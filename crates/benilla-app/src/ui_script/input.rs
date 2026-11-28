@@ -384,7 +384,7 @@ pub(crate) fn feed_keys<'a>(
         alt,
         sup,
     } = mods;
-    let mac = cfg!(target_os = "macos");
+    let mac = crate::textinput::host_is_mac();
     for ev in events {
         // What the layout names the key: the clipboard chords' letters, and a keyboard frame's
         // `arg1`, which the Key Bindings window also stores, so a key's press dispatches by the

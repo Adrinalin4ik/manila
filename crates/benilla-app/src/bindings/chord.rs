@@ -109,7 +109,16 @@ pub(crate) fn key_token(k: KeyCode, layout: &LayoutNames) -> Option<KeyName> {
         // The lookup folds `a`-`z` up (`0x64b419`), so Turkish `VK_OEM_7`'s `i` is `I`'s key.
         Some(LayoutName::Char(c)) => Some(KeyName::Char(c.to_ascii_uppercase())),
         Some(LayoutName::Dropped) => None,
-        None => fixed_name(k),
+        // The browser build has no layout to ask: winit's per-platform key naming rides a raw
+        // desktop event, so `LayoutNames` stays empty there and every letter came back unnamed —
+        // which silently dropped the box's clipboard chords (Cmd/Ctrl+V did nothing) and every
+        // letter binding. Falling back to the key's US position names them as the reference's
+        // own table would on a US keyboard.
+        None => fixed_name(k).or_else(|| {
+            super::layout::position(k)
+                .and_then(|p| p.us())
+                .map(KeyName::Char)
+        }),
     }
 }
 

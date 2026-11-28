@@ -18,3 +18,33 @@ impl Plugin for TextInputPlugin {
         app.init_non_send_resource::<HostClipboard>();
     }
 }
+
+/// Whether the OS puts its accelerators on Command (Cmd+C/V rather than Ctrl+C/V).
+///
+/// The desktop builds answer from their target; the browser runs the same `wasm32-unknown-unknown`
+/// binary on every OS, where `cfg!(target_os = "macos")` is false even on a Mac — which left
+/// Cmd+V with no chord at all. Ask the navigator there instead.
+pub(crate) fn host_is_mac() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(win) = web_sys::window() else {
+            return false;
+        };
+        let nav = win.navigator();
+        if nav
+            .platform()
+            .map(|p| p.contains("Mac"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        return nav
+            .user_agent()
+            .map(|u| u.contains("Macintosh"))
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        cfg!(target_os = "macos")
+    }
+}
