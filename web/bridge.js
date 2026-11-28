@@ -407,3 +407,16 @@ window.addEventListener('gamepadconnected', (e) => {
 
 window.wenilla = wenilla;
 export default wenilla;
+
+// **Paste without the Clipboard API.** `navigator.clipboard.readText()` needs a permission
+// grant and a focused document; when a browser refuses it the client has no way to paste at
+// all, because the canvas cancels the keydown that would fire a `paste` event. A native
+// `prompt()` is a real DOM input: the browser's own paste works there with no permission, so
+// this is the fallback the client falls back to after a refusal.
+window.__manila_paste_prompt = () => {
+  try {
+    return window.prompt('Paste the text, then press OK:', '') ?? '';
+  } catch (e) {
+    return '';
+  }
+};
