@@ -67,6 +67,31 @@ mod web {
 
     pub(super) struct BrowserClipboard;
 
+    thread_local! {
+        /// Set once the API has refused: a browser that said no once will keep saying no for this
+        /// origin, and every later paste would silently do nothing.
+        static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The native `prompt()` fallback: a DOM input, where the browser's own paste works without
+    /// any permission. Returns empty when the player cancelled or the page has no window.
+    fn prompt_paste() -> Option<String> {
+        use wasm_bindgen::JsCast;
+        let win = web_sys::window()?;
+        let f = match js_sys::Reflect::get(win.as_ref(), &"__manila_paste_prompt".into()) {
+            // `bridge.js` defines this; a page that never loaded it answers `undefined`, and a
+            // silent `None` there is what made the first cut of this fallback look like a no-op.
+            Ok(f) if f.is_function() => f,
+            _ => {
+                bevy::log::warn!("clipboard: bridge.js has no __manila_paste_prompt");
+                return None;
+            }
+        };
+        let f = f.dyn_into::<js_sys::Function>().ok()?;
+        let v = f.call0(&wasm_bindgen::JsValue::NULL).ok()?;
+        v.as_string().filter(|s| !s.is_empty())
+    }
+
     fn clipboard() -> Result<web_sys::Clipboard, String> {
         Ok(web_sys::window()
             .ok_or("no window")?
@@ -76,6 +101,9 @@ mod web {
 
     impl Pasteboard for BrowserClipboard {
         fn read_text(&mut self) -> Result<Option<String>, String> {
+            if REFUSED.with(|r| r.get()) {
+                return Ok(prompt_paste());
+            }
             let promise = clipboard()?.read_text();
             wasm_bindgen_futures::spawn_local(async move {
                 match wasm_bindgen_futures::JsFuture::from(promise).await {
@@ -84,7 +112,14 @@ mod web {
                             PENDING.with(|p| *p.borrow_mut() = Some(text));
                         }
                     }
-                    Err(e) => bevy::log::warn!("clipboard: readText refused — {e:?}"),
+                    Err(e) => {
+                        // Remember the refusal and answer this chord with the prompt instead.
+                        REFUSED.with(|r| r.set(true));
+                        bevy::log::warn!("clipboard: readText refused — {e:?}");
+                        if let Some(text) = prompt_paste() {
+                            PENDING.with(|p| *p.borrow_mut() = Some(text));
+                        }
+                    }
                 }
             });
             Ok(None)
