@@ -309,6 +309,7 @@ pub(super) fn spawn_part(
             static_mesh: part.mesh.clone(),
             skinned_mesh: part.skinned_mesh.clone(),
             material: mats.steady.clone(),
+            bind_pose_flap: super::is_bind_pose_flap(part),
         },
         dress.object.clone(),
         // The render meshes are `RENDER_WORLD`-only, so the ray pickers read this geometry.

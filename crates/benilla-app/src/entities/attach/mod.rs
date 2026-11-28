@@ -83,6 +83,18 @@ impl BodyPartsDesc<'_, '_> {
     }
 }
 pub(super) use redress::redress_player_looks;
+/// The goblin body model bakes a cloth flap (`Character\\Goblin\\RAG_01.blp`, geoset 0) onto the hip.
+/// Its bone chain carries no rotation keys in the stand sequences, so it holds the bind pose and
+/// sticks straight out of the hip instead of hanging. The world camera sits behind the body and
+/// never shows it; a preview or a pane's front view does, where it reads as broken geometry.
+pub(in crate::entities) fn is_bind_pose_flap(p: &super::EntityPart) -> bool {
+    p.geometry.texture.as_deref().is_some_and(|t| {
+        let t = t.replace('/', "\\").to_ascii_lowercase();
+        t.contains("goblin\\rag_")
+    })
+}
+
+
 
 /// Set up the skinned instance of a creature, player body or animated GameObject: the pose
 /// buffer, the palette slot and the global-sequence drive; the sequence clock is

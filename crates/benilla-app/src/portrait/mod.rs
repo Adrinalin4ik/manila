@@ -154,6 +154,11 @@ pub(crate) struct PortraitPart {
     /// `None` for a WMO-display part, which never skins; the booth draws the static twin.
     pub(crate) skinned_mesh: Option<Handle<Mesh>>,
     pub(crate) material: Handle<WowModelMaterial>,
+    /// The goblin model bakes a cloth flap (`Character\Goblin\RAG_01.blp`) onto the hip whose bone
+    /// chain never rotates in Stand: it holds the bind pose and sticks straight out instead of
+    /// hanging. The world camera sits behind the body and never shows it, but a pane's front view
+    /// does, where it reads as broken geometry. A pane skips it; the world keeps drawing it.
+    pub(crate) bind_pose_flap: bool,
 }
 
 /// Stamped on every bone-rider mesh child (helm, shoulder, held item). A booth seats it under its
@@ -1049,7 +1054,11 @@ impl DressedLook<'_, '_> {
             in_mount |= self.mounts.contains(e);
             if !in_mount {
                 if let Ok(p) = self.parts.get(e) {
-                    parts.push(p);
+                    // A pane shows the body head-on, where the goblin's bind-pose flap reads as a
+                    // stray bar; the world's behind-the-shoulder camera never shows it.
+                    if !p.bind_pose_flap {
+                        parts.push(p);
+                    }
                 }
             }
             if let Ok(r) = self.riders.get(e) {

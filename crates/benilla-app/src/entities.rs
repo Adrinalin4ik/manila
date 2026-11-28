@@ -404,6 +404,7 @@ impl Creatures {
                     static_mesh: part.mesh.clone(),
                     skinned_mesh: part.skinned_mesh.clone(),
                     material: part.material.clone(),
+                    bind_pose_flap: crate::entities::attach::is_bind_pose_flap(part),
                 }),
             }
         }
