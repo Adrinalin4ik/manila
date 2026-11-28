@@ -154,6 +154,9 @@ async fn upgrade(
                 port,
                 up = stats.up,
                 down = stats.down,
+                secs = stats.secs,
+                client_end = %stats.client_end,
+                upstream_end = %stats.upstream_end,
                 first_down = %stats.first_down,
                 "ws proxy session closed",
             ),
@@ -191,6 +194,14 @@ struct RelayStats {
     up: u64,
     down: u64,
     first_down: String,
+    /// How the client's side of the WebSocket ended: `close 1000 "…"` when it sent a Close frame,
+    /// `err …` when the stream failed, `eof` when it simply ended. A browser tab that crashes or
+    /// loses Wi-Fi produces `err`/`eof` with no Close; a page navigated away sends `close 1001`.
+    client_end: String,
+    /// How the upstream TCP ended: `eof` for a clean close, `err …` otherwise.
+    upstream_end: String,
+    /// Wall-clock seconds the session lived — the other half of "why did it drop".
+    secs: u64,
 }
 
 async fn relay(ws: WebSocket, upstream: &str, port: u16) -> anyhow::Result<RelayStats> {
@@ -199,13 +210,16 @@ async fn relay(ws: WebSocket, upstream: &str, port: u16) -> anyhow::Result<Relay
     let (mut tcp_r, mut tcp_w) = tcp.into_split();
     let (mut ws_tx, mut ws_rx) = ws.split();
 
+    let started = std::time::Instant::now();
     let tcp_to_ws = async {
         let mut buf = [0u8; 65536];
         let mut down: u64 = 0;
         let mut first_down = String::new();
+        let mut end = String::from("eof");
         loop {
             match tcp_r.read(&mut buf).await {
-                Ok(0) | Err(_) => {
+                Ok(0) => {
+                    end = "eof".to_string();
                     // If the client already sent its own Close, tungstenite auto-queues a reply
                     // the moment `ws_rx` reads it (the behaviour `Message::Close`'s docs mention:
                     // "axum will automatically respond with a close frame if necessary") — but
@@ -235,43 +249,68 @@ async fn relay(ws: WebSocket, upstream: &str, port: u16) -> anyhow::Result<Relay
                         .await
                         .is_err()
                     {
+                        end = "ws send failed".to_string();
                         break;
                     }
                 }
+                Err(e) => {
+                    end = format!("err {e}");
+                    break;
+                }
             }
         }
-        (down, first_down)
+        (down, first_down, end)
     };
 
     let ws_to_tcp = async {
         let mut up: u64 = 0;
+        let mut end = String::from("eof");
         loop {
             match ws_rx.next().await {
                 Some(Ok(Message::Binary(data))) => {
                     up += data.len() as u64;
                     if tcp_w.write_all(&data).await.is_err() {
+                        end = "tcp write failed".to_string();
                         break;
                     }
                 }
                 Some(Ok(Message::Text(text))) => {
                     up += text.len() as u64;
                     if tcp_w.write_all(text.as_bytes()).await.is_err() {
+                        end = "tcp write failed".to_string();
                         break;
                     }
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(Message::Close(frame))) => {
+                    end = match frame {
+                        Some(f) => format!("close {} {:?}", u16::from(f.code), f.reason),
+                        None => "close (no frame)".to_string(),
+                    };
+                    break;
+                }
+                Some(Err(e)) => {
+                    end = format!("err {e}");
+                    break;
+                }
+                None => {
+                    end = "eof".to_string();
+                    break;
+                }
             }
         }
         // Half-close our write side so the upstream sees EOF, not just a dangling socket.
         let _ = tcp_w.shutdown().await;
-        up
+        (up, end)
     };
 
-    let ((down, first_down), up) = tokio::join!(tcp_to_ws, ws_to_tcp);
+    let ((down, first_down, upstream_end), (up, client_end)) = tokio::join!(tcp_to_ws, ws_to_tcp);
     Ok(RelayStats {
         up,
         down,
         first_down,
+        client_end,
+        upstream_end,
+        secs: started.elapsed().as_secs(),
     })
 }
