@@ -22,6 +22,7 @@
 //! addon folder to anyone who can reach the socket, exactly as `/data` hands over the game files.
 //! `wenilla-realm` does not mount it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -37,6 +38,16 @@ use tokio::sync::OnceCell;
 struct AddonsState {
     root: Arc<PathBuf>,
     index: Arc<OnceCell<Bytes>>,
+    /// Case-folded relative path -> real path, built from the same walk as the index.
+    ///
+    /// **Why this exists.** The client folds every asset path to lowercase
+    /// (`world_assets::normalize_path`), so `Interface\AddOns\pfQuest\img\arrow.tga` is asked of
+    /// this route as `pfquest/img/arrow.tga`. A Windows install answers that (NTFS is
+    /// case-insensitive), and so does the iOS build (APFS default), but a Linux host is
+    /// case-sensitive: the direct join 404s and, e.g., pfQuest's quest arrow loses its texture
+    /// and simply never draws. One fold-to-real map turns the route into the case-insensitive
+    /// filesystem the client already assumes.
+    lower: Arc<OnceCell<HashMap<String, PathBuf>>>,
 }
 
 /// Build the `/addons/*` router over one `Interface/AddOns` directory.
@@ -50,6 +61,7 @@ pub fn router(root: PathBuf) -> Router {
         .with_state(AddonsState {
             root: Arc::new(root),
             index: Arc::default(),
+            lower: Arc::default(),
         })
 }
 
@@ -76,30 +88,118 @@ fn safe_relative(path: &str) -> Option<PathBuf> {
 }
 
 /// `GET /addons/{*path}` — one file out of the addon folder.
-async fn file(AxumPath(path): AxumPath<String>, State(state): State<AddonsState>) -> Response {
+///
+/// The direct join is tried first (the operator's own case, no map needed), then the case-folded
+/// map: the client asks in lowercase whatever the folder is called on disk.
+///
+/// Cache policy is `no-cache` + an mtime/size `ETag`: an addon folder is *live* (the operator
+/// edits files, a plugin manager installs and removes them), so a plain `max-age=3600` pinned a
+/// changed `.lua` in the browser for an hour and made edits appear to do nothing. Revalidation is
+/// one 304 on the LAN.
+async fn file(
+    AxumPath(path): AxumPath<String>,
+    State(state): State<AddonsState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let decoded = percent_encoding::percent_decode_str(&path).decode_utf8_lossy();
     let Some(rel) = safe_relative(&decoded) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let full = state.root.join(rel);
-    match tokio::task::spawn_blocking(move || std::fs::read(full)).await {
-        Ok(Ok(bytes)) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/octet-stream"),
-                // The operator's own files, cacheable by their browser and never by a shared one —
-                // the same terms `/data` serves the game files on.
-                (header::CACHE_CONTROL, "private, max-age=3600"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Ok(Err(_)) => StatusCode::NOT_FOUND.into_response(),
+    let full = state.root.join(&rel);
+    if let Some(resp) = serve_path(full, &headers).await {
+        return resp;
+    }
+
+    let root = Arc::clone(&state.root);
+    let built = state
+        .lower
+        .get_or_try_init(|| async move {
+            tokio::task::spawn_blocking(move || {
+                let mut out = HashMap::new();
+                for (name, path) in collect(&root) {
+                    out.insert(name.to_ascii_lowercase(), path);
+                }
+                out
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("addon case map: {e}"))
+        })
+        .await;
+
+    match built {
+        Ok(map) => match map.get(&decoded.to_ascii_lowercase().replace('\\', "/")) {
+            Some(path) => match serve_path(path.clone(), &headers).await {
+                Some(resp) => resp,
+                None => StatusCode::NOT_FOUND.into_response(),
+            },
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
         Err(e) => {
-            tracing::error!(error = %e, "addon read task panicked");
+            tracing::error!(error = %e, "addon case map failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// Serve one path with an mtime+size `ETag`, answering `304` when the client already has it.
+/// `None` means the path is unreadable — the caller turns that into a 404.
+async fn serve_path(full: PathBuf, headers: &axum::http::HeaderMap) -> Option<Response> {
+    let meta = tokio::task::spawn_blocking({
+        let full = full.clone();
+        move || std::fs::metadata(full)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let etag = format!("\"{mtime:x}-{:x}\"", meta.len());
+
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').any(|c| c.trim() == etag))
+        .unwrap_or(false)
+    {
+        return Some(
+            (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::ETAG, etag),
+                    (header::CACHE_CONTROL, "private, no-cache".to_string()),
+                ],
+            )
+                .into_response(),
+        );
+    }
+
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(full))
+        .await
+        .ok()?
+        .ok()?;
+    Some(file_response(Bytes::from(bytes), etag))
+}
+
+fn file_response(bytes: Bytes, etag: String) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            // Live files: revalidate every load (a 304 on the LAN), never serve a stale `.lua`
+            // out of the browser cache for an hour after the operator edited it.
+            (header::CACHE_CONTROL, "private, no-cache".to_string()),
+            (header::ETAG, etag),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 /// `GET /addons/__index` — every file under the addons root, as `/`-separated relative paths.
@@ -113,8 +213,8 @@ async fn index(State(state): State<AddonsState>) -> Response {
         .index
         .get_or_try_init(|| async move {
             let bytes = tokio::task::spawn_blocking(move || {
-                let mut names = Vec::new();
-                walk(&root, &root, &mut names);
+                let names: Vec<String> =
+                    collect(&root).into_iter().map(|(name, _)| name).collect();
                 Bytes::from(names.join("
 "))
             })
@@ -126,7 +226,14 @@ async fn index(State(state): State<AddonsState>) -> Response {
     match built {
         Ok(bytes) => (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                // `no-store`: the index is how the client learns which addons exist. A cached copy
+                // (the browser's heuristic freshness, since this route sent no cache header at
+                // all) hides a freshly installed addon for the whole session — the exact symptom
+                // of "the plugin manager installed it, the game never loads it".
+                (header::CACHE_CONTROL, "no-store"),
+            ],
             bytes.clone(),
         )
             .into_response(),
@@ -139,10 +246,18 @@ async fn index(State(state): State<AddonsState>) -> Response {
     }
 }
 
-/// Depth-first walk, collecting `/`-separated paths relative to `base`. Symlinks are followed by
-/// `read_dir`'s own semantics and a cycle would not terminate — the same exposure `/data`'s
-/// `Chain::list` has over the install, on a host that is already handing that install out whole.
-fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+/// Depth-first walk, collecting `/`-separated relative paths paired with their real path.
+///
+/// Symlinks are followed by `read_dir`'s own semantics and a cycle would not terminate — the same
+/// exposure `/data`'s `Chain::list` has over the install, on a host that is already handing that
+/// install out whole.
+fn collect(base: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    walk(base, base, &mut out);
+    out
+}
+
+fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return; // an unreadable folder is simply not listed
     };
@@ -160,7 +275,7 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
                 s.push_str(&part.as_os_str().to_string_lossy());
             }
             if !s.contains('\n') {
-                out.push(s);
+                out.push((s, path));
             }
         }
     }
