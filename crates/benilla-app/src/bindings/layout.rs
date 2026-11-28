@@ -24,7 +24,7 @@ pub(crate) enum Position {
 }
 
 impl Position {
-    fn us(self) -> Option<char> {
+    pub(super) fn us(self) -> Option<char> {
         match self {
             Position::Letter(c) | Position::Digit(c) => Some(c),
             Position::Punctuation(c) => c,
